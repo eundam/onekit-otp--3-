@@ -339,7 +339,7 @@ def already_running():
 
 
 def set_autostart(on):
-    """PASS 인증번호 화면이 뜰 때 확장 프로그램이 이 프로그램을 켤 수 있게 등록하거나 해제한다."""
+    """onekit에서 "본인명의 휴대전화"를 누를 때 확장 프로그램이 이 프로그램을 켤 수 있게 등록하거나 해제한다."""
     # 예전 방식(노트북을 켤 때 시작)의 바로 가기는 항상 지운다
     link = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/onekit-otp.lnk"
     link.unlink(missing_ok=True)
@@ -360,7 +360,7 @@ def set_autostart(on):
             except FileNotFoundError:
                 pass
     if on:
-        print("PASS 인증번호 화면이 뜨면 자동으로 실행됩니다. 노트북을 켤 때는 실행되지 않습니다.")
+        print('onekit에서 "본인명의 휴대전화"를 누르면 자동으로 실행됩니다. 노트북을 켤 때는 실행되지 않습니다.')
     else:
         manifest.unlink(missing_ok=True)
         print("자동 실행을 껐습니다. 필요할 때 run.bat을 직접 켜세요.")

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "onekit PASS 문자 인증 도우미",
-  "version": "1.2",
+  "version": "1.3",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3DGntF2ulKGrpNFkLxsmiBf3b8kG5IwmnKPjBeS4z+NVd5n0GW5P5CrArJOH7YhI1jyLV2lvEGBvdb3ajvp6KkTW3b5cwK6WKRCPPDUtPk5Ya4OQfM7DPKiE/YOA8D0YXdW40CtIXFP7eieqeqvN1aRJoNDcEqlmn7yzsp+rIJhAKXEJKp2jBhe9Quy7eY3hAIX8UBXA4N+HEoSaSA58az9sk1mp7eIVcUCEhywKwNAh4VC4yWoiYR8d/Aisomfz+xtwLPMkrKDFSEaJ15Au+Kp/PIDXiKzOgtgX2aMJJRbHVQV/ibdFiYrrSK3JKaZt7Y8uz4mgKAUqV/HgvxTJdQIDAQAB",
   "description": "PASS 문자 인증 화면의 반복 입력을 대신합니다. 보안문자는 직접 입력합니다.",
   "permissions": [
