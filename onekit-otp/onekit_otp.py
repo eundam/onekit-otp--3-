@@ -6,8 +6,10 @@
 import ctypes as C
 import asyncio
 import json
+import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -23,6 +25,7 @@ FRESH = 3        # 목록에 표시된 도착 시각이 이 시간(분) 안이�
 CLOCK = re.compile(r"(오전|오후|AM|PM)?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?", re.I)
 AUTO_AGE = 180  # 새 번호가 나타난 뒤 자동 입력을 시도하는 시간(초)
 WATCH = 600     # 인증 창이 앞에 온 뒤 최소화된 앱을 펼쳐 두고 확인하는 시간(초)
+LOAD = 8        # 앱을 새로 켰을 때 메시지 목록이 뜨기를 기다리는 시간(초)
 SETTLE = 4      # 앱을 펼친 직후 화면이 최신으로 바뀌기를 기다리는 시간(초)
 VK_F8 = 0x77
 
@@ -219,6 +222,22 @@ class PhoneWindow:
                     return hwnd
         return None
 
+    def launch(self):
+        """앱이 꺼져 있으면 켜고, 화면이 준비될 때까지 기다린 뒤 최소화한다."""
+        if self.find():
+            return
+        print("'휴대폰과 연결'을 여는 중입니다.", flush=True)
+        subprocess.Popen(["explorer.exe", r"shell:AppsFolder\Microsoft.YourPhone_8wekyb3d8bbwe!App"])
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            time.sleep(0.5)
+            hwnd = self.find()
+            if hwnd:
+                time.sleep(LOAD)
+                self.u.ShowWindow(hwnd, 6)
+                time.sleep(0.5)
+                return
+
     def open_behind(self):
         hwnd = self.find()
         if not hwnd or not self.u.IsIconic(hwnd):
@@ -301,7 +320,35 @@ def test(cfg, phone):
         time.sleep(1)
 
 
+def already_running():
+    """두 개가 함께 켜져 번호가 두 번 입력되는 것을 막는다. 핸들은 프로그램이 끝날 때 닫힌다."""
+    k = C.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.argtypes, k.CreateMutexW.restype = [W.LPVOID, W.BOOL, W.LPCWSTR], W.HANDLE
+    k.CreateMutexW(None, False, "onekit-otp-running")
+    return C.get_last_error() == 183
+
+
+def set_autostart(on):
+    """현재 사용자의 시작프로그램 폴더에 바로 가기를 만들거나 지운다."""
+    link = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/onekit-otp.lnk"
+    if not on:
+        link.unlink(missing_ok=True)
+        print("노트북을 켤 때 자동으로 시작하지 않습니다.")
+        return
+    script = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:OTP_LINK); "
+              "$s.TargetPath = $env:OTP_BAT; "
+              "$s.WorkingDirectory = $env:OTP_DIR; $s.WindowStyle = 7; $s.Save()")
+    env = {**os.environ, "OTP_LINK": str(link), "OTP_DIR": str(HERE.resolve()),
+           "OTP_BAT": str(HERE.resolve() / "run.bat")}
+    subprocess.run(["powershell", "-NoProfile", "-Command", script], env=env)
+    print("이제 노트북을 켜면 자동으로 시작합니다." if link.exists() else "자동 시작을 설정하지 못했습니다.")
+
+
 def run(cfg, phone):
+    if already_running():
+        print("이미 실행 중입니다. 이 창은 닫아도 됩니다.")
+        return
+    phone.launch()
     u, notes = phone.u, Notifications(cfg)
     notes.start()
     # 시작할 때 이미 와 있던 번호는 옛날 번호로 기억한다
@@ -384,6 +431,9 @@ def run(cfg, phone):
 if __name__ == "__main__":
     if sys.platform != "win32":
         sys.exit("Windows에서 실행해 주세요.")
+    if "--autostart-on" in sys.argv or "--autostart-off" in sys.argv:
+        set_autostart("--autostart-on" in sys.argv)
+        sys.exit()
     config = json.loads((HERE / "config.json").read_text(encoding="utf-8-sig"))
     window = PhoneWindow(load_user32(), config["app_titles"])
     try:
