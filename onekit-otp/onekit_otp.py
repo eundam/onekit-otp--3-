@@ -43,8 +43,10 @@ def sender_pattern(number):
     return re.compile(r"(?<!\d)(?:\+82" + DASH + ")?" + DASH.join(re.sub(r"\D", "", number)) + r"(?!\d)")
 
 
-def is_fresh(text, now):
-    """'오후 3:20' 같은 도착 시각이 방금인지 확인한다."""
+def is_fresh(text, now, limit=FRESH):
+    """'오후 3:20' 같은 도착 시각이 limit분 안인지 확인한다."""
+    if limit < 0:
+        return False
     if text.strip() in ("방금", "지금", "Now", "Just now"):
         return True
     m = CLOCK.fullmatch(text.strip())
@@ -54,11 +56,16 @@ def is_fresh(text, now):
     if half:
         hour = hour % 12 + (12 if half in ("오후", "PM") else 0)
     age = (now.tm_hour * 60 + now.tm_min - hour * 60 - minute) % 1440
-    return age <= FRESH or age == 1439  # 시계가 1분 어긋난 경우까지 허용
+    return age <= limit or age == 1439  # 시계가 1분 어긋난 경우까지 허용
 
 
-def candidates(nodes, cfg, now=None):
-    """왼쪽 목록의 미리보기에 보이는 최신 번호 [(번호, 방금 왔는지)]. 열려 있는 대화창은 읽지 않는다."""
+def fresh_limit(login):
+    """로그인한 분(分)부터 지금까지 몇 분인지. 이보다 먼저 온 문자는 로그인 전의 것이다."""
+    return min(FRESH, int(time.time() // 60 - login // 60))
+
+
+def candidates(nodes, cfg, limit=FRESH, now=None):
+    """왼쪽 목록의 미리보기에 보이는 최신 번호 [(번호, limit분 안에 왔는지)]. 열려 있는 대화창은 읽지 않는다."""
     now = now or time.localtime()
     sender = sender_pattern(cfg["sender"])
     labels = [n for n in nodes if sender.fullmatch(n.text.strip())]
@@ -78,11 +85,11 @@ def candidates(nodes, cfg, now=None):
         if any(near(n, s, 6) and s.y <= n.y + n.h for s in chat):
             continue  # 대화창 안의 문자(예전 번호일 수 있음)
         elif m and m.start() < 30:  # 한 항목에 발신자와 내용이 함께 있는 경우
-            left.append((n.x, n.y, code, any(is_fresh(t[0], now) for t in CLOCK.finditer(n.text))))
+            left.append((n.x, n.y, code, any(is_fresh(t[0], now, limit) for t in CLOCK.finditer(n.text))))
         else:
             for s in listing:
                 if near(n, s, 3) and 0 < n.y - s.y <= 3 * s.h:
-                    fresh = any(abs(t.y - s.y) <= s.h and is_fresh(t.text, now) for t in nodes
+                    fresh = any(abs(t.y - s.y) <= s.h and is_fresh(t.text, now, limit) for t in nodes
                                 if not any(near(t, c, 3) for c in chat))
                     left.append((n.x, n.y, code, fresh))
     if not left:
@@ -92,19 +99,19 @@ def candidates(nodes, cfg, now=None):
 
 
 class Tracker:
-    """새로 온 번호를 한 번만 내준다."""
+    """로그인한 뒤에 온 번호를 한 번만 내준다."""
 
-    def __init__(self, seen=()):
-        self.seen, self.newest, self.pending, self.until = set(seen), None, None, 0
-        self.primed = bool(self.seen)
+    def __init__(self):
+        self.seen, self.newest, self.pending, self.until = set(), None, None, 0
 
-    def update(self, found, now, settling=False):
-        # 처음 읽은 화면이나 앱을 펼친 직후의 번호는 도착 시각이 방금일 때만 새 번호로 본다
-        only_fresh = settling or not self.primed
-        new = [(c, fresh) for c, fresh in found if c not in self.seen]
+    def start(self, old):
+        """새 로그인: 이미 와 있던 번호는 옛날 번호로 기억하고, 기다리던 번호는 버린다."""
+        self.seen.update(old)
+        self.newest = self.pending = None
+
+    def update(self, found, now):
+        code = next((c for c, fresh in found if fresh and c not in self.seen), None)
         self.seen.update(c for c, _ in found)
-        self.primed = self.primed or bool(found)
-        code = next((c for c, fresh in new if fresh or not only_fresh), None)
         if code:
             self.newest = self.pending = code
             self.until = now + AUTO_AGE
@@ -338,6 +345,24 @@ def already_running():
     return C.get_last_error() == 183
 
 
+class LoginSignal:
+    """이미 켜져 있는 프로그램에 새 로그인이 시작됐다고 알린다."""
+
+    def __init__(self):
+        self.k = C.WinDLL("kernel32")
+        self.k.CreateEventW.argtypes = [W.LPVOID, W.BOOL, W.BOOL, W.LPCWSTR]
+        self.k.CreateEventW.restype = W.HANDLE
+        self.k.SetEvent.argtypes = [W.HANDLE]
+        self.k.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+        self.event = self.k.CreateEventW(None, False, False, "onekit-otp-login")
+
+    def send(self):
+        self.k.SetEvent(self.event)
+
+    def received(self):
+        return self.k.WaitForSingleObject(self.event, 0) == 0
+
+
 def set_autostart(on):
     """onekit에서 "본인명의 휴대전화"를 누를 때 확장 프로그램이 이 프로그램을 켤 수 있게 등록하거나 해제한다."""
     # 예전 방식(노트북을 켤 때 시작)의 바로 가기는 항상 지운다
@@ -369,11 +394,16 @@ def set_autostart(on):
 def native_host():
     """확장 프로그램의 요청을 받아 프로그램을 따로 켜고 바로 끝난다."""
     size = int.from_bytes(sys.stdin.buffer.read(4), sys.byteorder)
-    if not size or json.loads(sys.stdin.buffer.read(size)) != {"cmd": "start"}:
+    msg = json.loads(sys.stdin.buffer.read(size)) if size else {}
+    if msg.get("cmd") != "start":
         return
     info = subprocess.STARTUPINFO()
     info.dwFlags, info.wShowWindow = subprocess.STARTF_USESHOWWINDOW, 7  # PASS 창을 가리지 않게 최소화로
     command = [sys.executable, str(HERE / "onekit_otp.py"), "--once"]
+    if msg.get("login"):
+        command.append("--login")
+    elif isinstance(msg.get("since"), (int, float)):
+        command.append(f"--since={int(msg['since'] / 1000)}")
     flags = subprocess.CREATE_NEW_CONSOLE
     try:  # 브라우저가 이 연결을 닫아도 계속 실행되게 한다
         subprocess.Popen(command, cwd=HERE, startupinfo=info, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB)
@@ -384,26 +414,44 @@ def native_host():
     sys.stdout.buffer.flush()
 
 
-def run(cfg, phone, once=False):
-    """once: 확장 프로그램이 켠 경우. PASS 창을 WATCH초 동안 쓰지 않으면 스스로 끝난다."""
+def run(cfg, phone, once=False, login=None, new_login=False):
+    """once: 확장 프로그램이 켠 경우. PASS 창을 WATCH초 동안 쓰지 않으면 스스로 끝난다.
+
+    login: 로그인을 시작한 시각. 이 뒤에 온 번호만 자동으로 입력한다. 없으면 지금으로 본다.
+    new_login: 방금 "본인명의 휴대전화"를 눌러 켠 경우. 이미 켜져 있으면 그쪽에 알린다.
+    """
+    signal = LoginSignal()
     if already_running():
+        if new_login:
+            signal.send()
         print("이미 실행 중입니다. 이 창은 닫아도 됩니다.")
         return
+    if not login or not 0 <= time.time() - login <= WATCH:
+        login = time.time()
     phone.launch()
-    u, notes = phone.u, Notifications(cfg)
+    u, notes, tracker, status = phone.u, Notifications(cfg), Tracker(), None
+    signal.received()  # 켜지기 전에 남은 신호는 버린다
     notes.start()
-    # 시작할 때 이미 와 있던 번호는 옛날 번호로 기억한다. 방금 온 번호는 새 번호로 남겨 둔다
-    phone.open_behind()
-    old = set()
-    while True:
-        nodes = phone.read()
-        found = candidates(nodes, cfg) if nodes else []
-        old.update(c for c, fresh in found if not fresh)
-        if not phone.settling():
-            break
-        time.sleep(0.5)
-    tracker, status = Tracker(old), None
-    phone.minimize()
+
+    def begin():
+        """로그인 전에 이미 와 있던 번호를 읽어 옛날 번호로 기억한다."""
+        phone.open_behind()
+        old = set()
+        while True:
+            nodes = phone.read()
+            # 로그인과 같은 분에 온 번호는 앞뒤를 알 수 없으므로 옛날 번호로 본다
+            found = candidates(nodes, cfg, fresh_limit(login) - 1) if nodes else []
+            old.update(c for c, fresh in found if not fresh)
+            if not phone.settling():
+                break
+            time.sleep(0.5)
+        while not notes.found.empty():
+            old.add(notes.found.get())
+        tracker.start(old)
+        phone.minimize()
+        return nodes, found
+
+    nodes, found = begin()
 
     def report(nodes, found):
         nonlocal status
@@ -425,6 +473,11 @@ def run(cfg, phone, once=False):
     last_used = time.monotonic()
     while True:
         time.sleep(0.05)
+        if signal.received():
+            print("새 로그인을 시작했습니다. 지금부터 온 번호만 입력합니다.", flush=True)
+            login, last_used = time.time(), time.monotonic()
+            begin()
+            shown, session, watch_until, next_read = None, None, 0, 0
         title = front_title(u)
         ok, now = allowed(title, cfg["watch_titles"]), time.monotonic()
         if ok:
@@ -454,10 +507,10 @@ def run(cfg, phone, once=False):
                 time.sleep(0.1)
         nodes = phone.read()
         next_read = time.monotonic() + 1
-        found = candidates(nodes, cfg) if nodes else []
+        found = candidates(nodes, cfg, fresh_limit(login)) if nodes else []
         if now < watch_until and not phone.settling():
             report(nodes, found)
-        pending = tracker.update(alerts + found, time.monotonic(), phone.settling())
+        pending = tracker.update(alerts + found, time.monotonic())
         code = (pending or tracker.newest or (found[0][0] if found else None)) if manual else pending
         title = front_title(u)  # 입력 직전에 창을 확인
         if code and allowed(title, cfg["input_titles"]):
@@ -489,7 +542,8 @@ if __name__ == "__main__":
         if "--test" in sys.argv:
             test(config, window)
         else:
-            run(config, window, "--once" in sys.argv)
+            since = next((int(a[8:]) for a in sys.argv if re.fullmatch(r"--since=\d+", a)), None)
+            run(config, window, "--once" in sys.argv, since, "--login" in sys.argv)
     except KeyboardInterrupt:
         pass
     finally:

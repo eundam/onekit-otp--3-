@@ -77,7 +77,7 @@
       document.title = "PASS 본인확인 - 인증번호 입력 대기";
       if (!done.has("launch")) {
         done.add("launch");
-        chrome.runtime.sendMessage("start-otp").then((ok) => { launched = ok; }, () => { launched = false; });
+        chrome.runtime.sendMessage({ type: "start-otp", since: cfg.schoolClick }).then((ok) => { launched = ok; }, () => { launched = false; });
       }
       const code = inputs.find((e) => kind(e) === "code") || inputs[0];
       if (!code) return;
