@@ -52,7 +52,7 @@ def is_fresh(text, now):
 
 
 def candidates(nodes, cfg, now=None):
-    """최신일 수 있는 번호들 [(번호, 방금 왔는지)]: 왼쪽 목록의 미리보기, 대화창의 맨 아래 문자."""
+    """왼쪽 목록의 미리보기에 보이는 최신 번호 [(번호, 방금 왔는지)]. 열려 있는 대화창은 읽지 않는다."""
     now = now or time.localtime()
     sender = sender_pattern(cfg["sender"])
     labels = [n for n in nodes if sender.fullmatch(n.text.strip())]
@@ -63,14 +63,14 @@ def candidates(nodes, cfg, now=None):
     # 같은 세로줄에 발신번호가 여러 번 나오면(제목, 부제목, 말풍선) 대화창이다
     chat = [s for s in labels if sum(near(o, s, 3) for o in labels) >= 2]
     listing = [s for s in labels if s not in chat]
-    left, bubbles = [], []
+    left = []
     for n in nodes:
         codes = set(CODE.findall(n.text))
         if len(codes) != 1 or cfg["keyword"] not in n.text:
             continue
         code, m = codes.pop(), sender.search(n.text)
         if any(near(n, s, 6) and s.y <= n.y + n.h for s in chat):
-            bubbles.append((n.y, code))
+            continue  # 대화창 안의 문자(예전 번호일 수 있음)
         elif m and m.start() < 30:  # 한 항목에 발신자와 내용이 함께 있는 경우
             left.append((n.x, n.y, code, any(is_fresh(t[0], now) for t in CLOCK.finditer(n.text))))
         else:
@@ -79,13 +79,10 @@ def candidates(nodes, cfg, now=None):
                     fresh = any(abs(t.y - s.y) <= s.h and is_fresh(t.text, now) for t in nodes
                                 if not any(near(t, c, 3) for c in chat))
                     left.append((n.x, n.y, code, fresh))
-    result = []
-    if left:
-        code = min(left)[2]
-        result.append((code, any(f[2] == code and f[3] for f in left)))
-    if bubbles and max(bubbles)[1] not in [r[0] for r in result]:
-        result.append((max(bubbles)[1], False))
-    return result
+    if not left:
+        return []
+    code = min(left)[2]
+    return [(code, any(f[2] == code and f[3] for f in left))]
 
 
 class Tracker:
@@ -249,6 +246,13 @@ class PhoneWindow:
             self.u.SetForegroundWindow(front)
         self.opened, self.settle_until = hwnd, time.monotonic() + SETTLE
 
+    def minimize(self):
+        """누가 펼쳤든 창을 최소화한다. 프로그램을 시작할 때 한 번 쓴다."""
+        hwnd = self.find()
+        if hwnd and not self.u.IsIconic(hwnd):
+            self.u.ShowWindow(hwnd, 7)  # 활성화하지 않고 최소화
+        self.opened = None
+
     def restore_minimized(self):
         """이 프로그램이 펼친 창만 다시 최소화한다. 사용자가 앞으로 꺼냈으면 그대로 둔다."""
         if self.opened and self.u.GetForegroundWindow() != self.opened:
@@ -351,18 +355,18 @@ def run(cfg, phone):
     phone.launch()
     u, notes = phone.u, Notifications(cfg)
     notes.start()
-    # 시작할 때 이미 와 있던 번호는 옛날 번호로 기억한다
+    # 시작할 때 이미 와 있던 번호는 옛날 번호로 기억한다. 방금 온 번호는 새 번호로 남겨 둔다
     phone.open_behind()
-    old = {}
+    old = set()
     while True:
         nodes = phone.read()
         found = candidates(nodes, cfg) if nodes else []
-        old.update(dict(found))
+        old.update(c for c, fresh in found if not fresh)
         if not phone.settling():
             break
         time.sleep(0.5)
     tracker, status = Tracker(old), None
-    phone.restore_minimized()
+    phone.minimize()
 
     def report(nodes, found):
         nonlocal status
