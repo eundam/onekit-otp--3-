@@ -17,6 +17,9 @@ from collections import namedtuple
 from ctypes import wintypes as W
 from pathlib import Path
 
+if sys.platform == "win32":
+    import winreg
+
 HERE = Path(__file__).parent
 CODE = re.compile(r"(?<!\d)\d{6}(?!\d)")
 HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
@@ -28,6 +31,9 @@ WATCH = 600     # 인증 창이 앞에 온 뒤 최소화된 앱을 펼쳐 두고
 LOAD = 8        # 앱을 새로 켰을 때 메시지 목록이 뜨기를 기다리는 시간(초)
 SETTLE = 4      # 앱을 펼친 직후 화면이 최신으로 바뀌기를 기다리는 시간(초)
 VK_F8 = 0x77
+HOST = "com.onekit.otp"  # 확장 프로그램이 이 프로그램을 부르는 이름
+EXTENSION_ID = "kbooikbeelgjfmmfgofaepajijlipbgj"  # extension/manifest.json의 key로 정해지는 값
+BROWSERS = (r"Google\Chrome", r"Microsoft\Edge")
 
 # 화면 요소: 종류, 글자, 왼쪽/위 좌표, 높이
 Node = namedtuple("Node", "kind text x y h")
@@ -333,22 +339,53 @@ def already_running():
 
 
 def set_autostart(on):
-    """현재 사용자의 시작프로그램 폴더에 바로 가기를 만들거나 지운다."""
+    """PASS 인증번호 화면이 뜰 때 확장 프로그램이 이 프로그램을 켤 수 있게 등록하거나 해제한다."""
+    # 예전 방식(노트북을 켤 때 시작)의 바로 가기는 항상 지운다
     link = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/onekit-otp.lnk"
-    if not on:
-        link.unlink(missing_ok=True)
-        print("노트북을 켤 때 자동으로 시작하지 않습니다.")
+    link.unlink(missing_ok=True)
+    manifest = HERE.resolve() / "native_host.json"
+    if on:
+        manifest.write_text(json.dumps({
+            "name": HOST, "description": "onekit-otp", "type": "stdio",
+            "path": str(HERE.resolve() / "native_host.bat"),
+            "allowed_origins": [f"chrome-extension://{EXTENSION_ID}/"],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    for browser in BROWSERS:
+        key = rf"Software\{browser}\NativeMessagingHosts\{HOST}"
+        if on:
+            winreg.SetValue(winreg.HKEY_CURRENT_USER, key, winreg.REG_SZ, str(manifest))
+        else:
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            except FileNotFoundError:
+                pass
+    if on:
+        print("PASS 인증번호 화면이 뜨면 자동으로 실행됩니다. 노트북을 켤 때는 실행되지 않습니다.")
+    else:
+        manifest.unlink(missing_ok=True)
+        print("자동 실행을 껐습니다. 필요할 때 run.bat을 직접 켜세요.")
+
+
+def native_host():
+    """확장 프로그램의 요청을 받아 프로그램을 따로 켜고 바로 끝난다."""
+    size = int.from_bytes(sys.stdin.buffer.read(4), sys.byteorder)
+    if not size or json.loads(sys.stdin.buffer.read(size)) != {"cmd": "start"}:
         return
-    script = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:OTP_LINK); "
-              "$s.TargetPath = $env:OTP_BAT; "
-              "$s.WorkingDirectory = $env:OTP_DIR; $s.WindowStyle = 7; $s.Save()")
-    env = {**os.environ, "OTP_LINK": str(link), "OTP_DIR": str(HERE.resolve()),
-           "OTP_BAT": str(HERE.resolve() / "run.bat")}
-    subprocess.run(["powershell", "-NoProfile", "-Command", script], env=env)
-    print("이제 노트북을 켜면 자동으로 시작합니다." if link.exists() else "자동 시작을 설정하지 못했습니다.")
+    info = subprocess.STARTUPINFO()
+    info.dwFlags, info.wShowWindow = subprocess.STARTF_USESHOWWINDOW, 7  # PASS 창을 가리지 않게 최소화로
+    command = [sys.executable, str(HERE / "onekit_otp.py"), "--once"]
+    flags = subprocess.CREATE_NEW_CONSOLE
+    try:  # 브라우저가 이 연결을 닫아도 계속 실행되게 한다
+        subprocess.Popen(command, cwd=HERE, startupinfo=info, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB)
+    except PermissionError:
+        subprocess.Popen(command, cwd=HERE, startupinfo=info, creationflags=flags)
+    reply = b'{"ok":true}'
+    sys.stdout.buffer.write(len(reply).to_bytes(4, sys.byteorder) + reply)
+    sys.stdout.buffer.flush()
 
 
-def run(cfg, phone):
+def run(cfg, phone, once=False):
+    """once: 확장 프로그램이 켠 경우. PASS 창을 WATCH초 동안 쓰지 않으면 스스로 끝난다."""
     if already_running():
         print("이미 실행 중입니다. 이 창은 닫아도 됩니다.")
         return
@@ -385,10 +422,15 @@ def run(cfg, phone):
     print("실행 중입니다. 이 창을 켜 두세요. (F8: 최신 번호 입력, Ctrl+C: 종료)", flush=True)
     u.GetAsyncKeyState(VK_F8)
     shown, session, watch_until, next_read = None, None, 0, 0
+    last_used = time.monotonic()
     while True:
         time.sleep(0.05)
         title = front_title(u)
         ok, now = allowed(title, cfg["watch_titles"]), time.monotonic()
+        if ok:
+            last_used = now
+        elif once and now - last_used > WATCH:
+            return
         if ok and title != session:  # 인증 창이 새로 앞에 왔을 때 감시 시작
             watch_until, next_read = now + WATCH, 0
             if allowed(title, cfg["input_titles"]):
@@ -438,10 +480,16 @@ if __name__ == "__main__":
     if "--autostart-on" in sys.argv or "--autostart-off" in sys.argv:
         set_autostart("--autostart-on" in sys.argv)
         sys.exit()
+    if "--native" in sys.argv:
+        native_host()
+        sys.exit()
     config = json.loads((HERE / "config.json").read_text(encoding="utf-8-sig"))
     window = PhoneWindow(load_user32(), config["app_titles"])
     try:
-        (test if "--test" in sys.argv else run)(config, window)
+        if "--test" in sys.argv:
+            test(config, window)
+        else:
+            run(config, window, "--once" in sys.argv)
     except KeyboardInterrupt:
         pass
     finally:

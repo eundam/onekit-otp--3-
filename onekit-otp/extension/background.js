@@ -1,0 +1,7 @@
+// PASS 인증번호 화면이 뜨면 PC 프로그램(onekit_otp.py)을 켠다. 이미 켜져 있으면 새로 켜진 쪽이 바로 끝난다.
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg !== "start-otp") return;
+  chrome.runtime.sendNativeMessage("com.onekit.otp", { cmd: "start" })
+    .then((r) => reply(!!r?.ok), () => reply(false));
+  return true;  // 응답을 나중에 보낸다
+});

@@ -10,6 +10,7 @@
   };
 
   const done = new Set();  // 이 화면에서 이미 한 동작
+  let launched = true;  // PC 프로그램을 켜는 데 성공했는지
 
   // 안내 막대
   const bar = document.createElement("div");
@@ -74,11 +75,17 @@
     // 문자로 받은 인증번호: PC 프로그램이 입력하면 확인을 누른다
     if (/인증번호6자리를?입력/.test(text)) {
       document.title = "PASS 본인확인 - 인증번호 입력 대기";
+      if (!done.has("launch")) {
+        done.add("launch");
+        chrome.runtime.sendMessage("start-otp").then((ok) => { launched = ok; }, () => { launched = false; });
+      }
       const code = inputs.find((e) => kind(e) === "code") || inputs[0];
       if (!code) return;
       if (/^\d{6}$/.test(code.value)) return void clickOnce("code" + code.value, confirmButton());
       if (document.activeElement !== code) code.focus();
-      return say("문자를 기다리는 중입니다. run.bat이 켜져 있어야 합니다. (직접 입력해도 됩니다)");
+      return say(launched
+        ? "문자를 기다리는 중입니다. (직접 입력해도 됩니다)"
+        : "프로그램을 자동으로 켜지 못했습니다. run.bat을 켜거나 직접 입력하세요. (autostart-on.bat을 한 번 실행하면 자동으로 켜집니다)");
     }
     document.title = "PASS 본인확인";
 
