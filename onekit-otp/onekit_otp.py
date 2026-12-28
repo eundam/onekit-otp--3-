@@ -1,0 +1,394 @@
+"""'휴대폰과 연결' 앱 화면에서 인증번호를 읽어 입력칸에 자동 입력 (Windows 전용).
+
+왼쪽 메시지 목록에서 지정한 발신번호의 최신 문자만 읽는다.
+확인 버튼은 누르지 않으며, 번호를 저장하거나 외부로 보내지 않는다.
+"""
+import ctypes as C
+import asyncio
+import json
+import queue
+import re
+import sys
+import threading
+import time
+from collections import namedtuple
+from ctypes import wintypes as W
+from pathlib import Path
+
+HERE = Path(__file__).parent
+CODE = re.compile(r"(?<!\d)\d{6}(?!\d)")
+HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+DASH = r"[\s\-\u2010-\u2015]*"
+FRESH = 3        # 목록에 표시된 도착 시각이 이 시간(분) 안이면 방금 온 문자로 본다
+CLOCK = re.compile(r"(오전|오후|AM|PM)?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?", re.I)
+AUTO_AGE = 180  # 새 번호가 나타난 뒤 자동 입력을 시도하는 시간(초)
+WATCH = 600     # 인증 창이 앞에 온 뒤 최소화된 앱을 펼쳐 두고 확인하는 시간(초)
+SETTLE = 4      # 앱을 펼친 직후 화면이 최신으로 바뀌기를 기다리는 시간(초)
+VK_F8 = 0x77
+
+# 화면 요소: 종류, 글자, 왼쪽/위 좌표, 높이
+Node = namedtuple("Node", "kind text x y h")
+
+
+def sender_pattern(number):
+    return re.compile(r"(?<!\d)(?:\+82" + DASH + ")?" + DASH.join(re.sub(r"\D", "", number)) + r"(?!\d)")
+
+
+def is_fresh(text, now):
+    """'오후 3:20' 같은 도착 시각이 방금인지 확인한다."""
+    if text.strip() in ("방금", "지금", "Now", "Just now"):
+        return True
+    m = CLOCK.fullmatch(text.strip())
+    if not m:
+        return False
+    half, hour, minute = (m[1] or m[4] or "").upper(), int(m[2]), int(m[3])
+    if half:
+        hour = hour % 12 + (12 if half in ("오후", "PM") else 0)
+    age = (now.tm_hour * 60 + now.tm_min - hour * 60 - minute) % 1440
+    return age <= FRESH or age == 1439  # 시계가 1분 어긋난 경우까지 허용
+
+
+def candidates(nodes, cfg, now=None):
+    """최신일 수 있는 번호들 [(번호, 방금 왔는지)]: 왼쪽 목록의 미리보기, 대화창의 맨 아래 문자."""
+    now = now or time.localtime()
+    sender = sender_pattern(cfg["sender"])
+    labels = [n for n in nodes if sender.fullmatch(n.text.strip())]
+
+    def near(a, b, times):
+        return abs(a.x - b.x) <= times * b.h
+
+    # 같은 세로줄에 발신번호가 여러 번 나오면(제목, 부제목, 말풍선) 대화창이다
+    chat = [s for s in labels if sum(near(o, s, 3) for o in labels) >= 2]
+    listing = [s for s in labels if s not in chat]
+    left, bubbles = [], []
+    for n in nodes:
+        codes = set(CODE.findall(n.text))
+        if len(codes) != 1 or cfg["keyword"] not in n.text:
+            continue
+        code, m = codes.pop(), sender.search(n.text)
+        if any(near(n, s, 6) and s.y <= n.y + n.h for s in chat):
+            bubbles.append((n.y, code))
+        elif m and m.start() < 30:  # 한 항목에 발신자와 내용이 함께 있는 경우
+            left.append((n.x, n.y, code, any(is_fresh(t[0], now) for t in CLOCK.finditer(n.text))))
+        else:
+            for s in listing:
+                if near(n, s, 3) and 0 < n.y - s.y <= 3 * s.h:
+                    fresh = any(abs(t.y - s.y) <= s.h and is_fresh(t.text, now) for t in nodes
+                                if not any(near(t, c, 3) for c in chat))
+                    left.append((n.x, n.y, code, fresh))
+    result = []
+    if left:
+        code = min(left)[2]
+        result.append((code, any(f[2] == code and f[3] for f in left)))
+    if bubbles and max(bubbles)[1] not in [r[0] for r in result]:
+        result.append((max(bubbles)[1], False))
+    return result
+
+
+class Tracker:
+    """새로 온 번호를 한 번만 내준다."""
+
+    def __init__(self, seen=()):
+        self.seen, self.newest, self.pending, self.until = set(seen), None, None, 0
+        self.primed = bool(self.seen)
+
+    def update(self, found, now, settling=False):
+        # 처음 읽은 화면이나 앱을 펼친 직후의 번호는 도착 시각이 방금일 때만 새 번호로 본다
+        only_fresh = settling or not self.primed
+        new = [(c, fresh) for c, fresh in found if c not in self.seen]
+        self.seen.update(c for c, _ in found)
+        self.primed = self.primed or bool(found)
+        code = next((c for c, fresh in new if fresh or not only_fresh), None)
+        if code:
+            self.newest = self.pending = code
+            self.until = now + AUTO_AGE
+        if now >= self.until:
+            self.pending = None
+        return self.pending
+
+
+class Notifications(threading.Thread):
+    """Windows 알림으로 온 문자도 함께 확인한다. 쓸 수 없는 환경이면 조용히 끝난다."""
+
+    def __init__(self, cfg):
+        super().__init__(daemon=True)
+        self.cfg, self.found = cfg, queue.Queue()
+
+    def code_in(self, lines):
+        sender = sender_pattern(self.cfg["sender"])
+        lines = [HIDDEN.sub("", t).strip() for t in lines]
+        text = "\n".join(lines)
+        codes = set(CODE.findall(text))
+        if any(sender.fullmatch(t) for t in lines) and self.cfg["keyword"] in text and len(codes) == 1:
+            return codes.pop()
+        return None
+
+    def run(self):
+        try:
+            asyncio.run(self.watch())
+        except Exception:
+            pass
+
+    async def watch(self):
+        from winrt.windows.ui.notifications import KnownNotificationBindings, NotificationKinds
+        from winrt.windows.ui.notifications.management import (
+            UserNotificationListener as L, UserNotificationListenerAccessStatus as S)
+        listener = L.current
+        if await listener.request_access_async() != S.ALLOWED:
+            return
+        seen, first = set(), True
+        while True:
+            for n in await listener.get_notifications_async(NotificationKinds.TOAST):
+                if n.id in seen:
+                    continue
+                seen.add(n.id)
+                try:
+                    binding = n.notification.visual.get_binding(KnownNotificationBindings.toast_generic)
+                    code = self.code_in([t.text for t in binding.get_text_elements()]) if binding else None
+                except (OSError, AttributeError):
+                    continue
+                if code and not first:  # 시작 전에 와 있던 알림은 무시
+                    self.found.put(code)
+            first = False
+            await asyncio.sleep(0.7)
+
+
+class KEYBDINPUT(C.Structure):
+    _fields_ = [("vk", W.WORD), ("scan", W.WORD), ("flags", W.DWORD),
+                ("time", W.DWORD), ("extra", C.c_size_t)]
+
+
+class MOUSEINPUT(C.Structure):  # INPUT 구조체 크기를 맞추기 위해 필요
+    _fields_ = [("dx", W.LONG), ("dy", W.LONG), ("data", W.DWORD),
+                ("flags", W.DWORD), ("time", W.DWORD), ("extra", C.c_size_t)]
+
+
+class _U(C.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
+
+
+class INPUT(C.Structure):
+    _fields_ = [("type", W.DWORD), ("u", _U)]
+
+
+def load_user32():
+    u = C.WinDLL("user32", use_last_error=True)
+    u.GetForegroundWindow.restype = W.HWND
+    u.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
+    u.GetAsyncKeyState.restype = C.c_short
+    u.FindWindowW.argtypes, u.FindWindowW.restype = [W.LPCWSTR, W.LPCWSTR], W.HWND
+    u.IsIconic.argtypes = [W.HWND]
+    u.ShowWindow.argtypes = [W.HWND, C.c_int]
+    u.SetForegroundWindow.argtypes = [W.HWND]
+    u.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
+    u.SendInput.argtypes = [W.UINT, C.POINTER(INPUT), C.c_int]
+    return u
+
+
+def front_title(u):
+    buf = C.create_unicode_buffer(512)
+    u.GetWindowTextW(u.GetForegroundWindow(), buf, 512)
+    return buf.value
+
+
+def allowed(title, titles):
+    return any(t.lower() in title.lower() for t in titles)
+
+
+def type_code(u, code):
+    for ch in code:
+        ev = (INPUT * 2)()
+        for i, flags in enumerate((0, 2)):
+            ev[i].type = 1
+            ev[i].u.ki = KEYBDINPUT(ord(ch), u.MapVirtualKeyW(ord(ch), 0), flags, 0, 0)
+        u.SendInput(2, ev, C.sizeof(INPUT))
+        time.sleep(0.04)
+
+
+class PhoneWindow:
+    """'휴대폰과 연결' 창. 최소화돼 있으면 필요할 때만 다른 창 뒤에 펼친다."""
+
+    def __init__(self, u, titles):
+        self.u, self.titles, self.opened, self.settle_until = u, titles, None, 0
+
+    def find(self):
+        for cls in ("ApplicationFrameWindow", None):
+            for title in self.titles:
+                hwnd = self.u.FindWindowW(cls, title)
+                if hwnd:
+                    return hwnd
+        return None
+
+    def open_behind(self):
+        hwnd = self.find()
+        if not hwnd or not self.u.IsIconic(hwnd):
+            return
+        front = self.u.GetForegroundWindow()
+        self.u.ShowWindow(hwnd, 4)  # 활성화하지 않고 펼치기
+        self.u.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0013)  # 맨 뒤로, 크기·위치 유지
+        if front and self.u.GetForegroundWindow() != front:
+            self.u.SetForegroundWindow(front)
+        self.opened, self.settle_until = hwnd, time.monotonic() + SETTLE
+
+    def restore_minimized(self):
+        """이 프로그램이 펼친 창만 다시 최소화한다. 사용자가 앞으로 꺼냈으면 그대로 둔다."""
+        if self.opened and self.u.GetForegroundWindow() != self.opened:
+            self.u.ShowWindow(self.opened, 7)  # 활성화하지 않고 최소화
+        self.opened = None
+
+    def settling(self):
+        return time.monotonic() < self.settle_until
+
+    def read(self):
+        """화면 요소 목록. 창이 없으면 None, 최소화 상태거나 읽지 못하면 빈 목록."""
+        hwnd = self.find()
+        if not hwnd:
+            return None
+        if self.u.IsIconic(hwnd):
+            return []
+        return read_nodes(hwnd)
+
+
+def read_nodes(hwnd):
+    import uiautomation as auto
+    nodes = []
+    try:
+        for c, _ in auto.WalkControl(auto.ControlFromHandle(hwnd), maxDepth=40):
+            r = c.BoundingRectangle
+            if r.right > r.left and r.bottom > r.top:
+                text = HIDDEN.sub("", c.Name or "")
+                nodes.append(Node(c.ControlTypeName, text, r.left, r.top, r.bottom - r.top))
+    except Exception:  # 읽는 도중 화면이 바뀐 경우: 다음 번에 다시 읽는다
+        return []
+    return nodes
+
+
+def save_diagnosis(nodes, cfg):
+    """화면 구조만 저장한다. 인증 문자 외의 글자는 빼고 숫자는 가린다."""
+    sender = sender_pattern(cfg["sender"])
+    lines = []
+    for n in nodes:
+        text = "발신자 " if sender.search(n.text) else ""
+        if cfg["keyword"] in n.text and CODE.search(n.text):
+            text += "인증문자 "
+        lines.append(f"{n.kind} x={n.x} y={n.y} h={n.h} len={len(n.text)} {text}")
+    (HERE / "diagnosis.txt").write_text("\n".join(lines), encoding="utf-8")
+
+
+def test(cfg, phone):
+    print("확인 중입니다. 최소화돼 있으면 잠시 뒤쪽에 펼칩니다. (Ctrl+C: 종료)\n")
+    shown, saved, last = None, False, None
+    while True:
+        phone.open_behind()
+        nodes = phone.read()
+        found = candidates(nodes, cfg) if nodes else []
+        code = found[0][0] if found else None
+        if not code and nodes is not None and phone.settling():
+            time.sleep(0.5)
+            continue
+        if nodes is None:
+            state = "'휴대폰과 연결' 창을 찾지 못했습니다. 앱을 열어 주세요."
+        elif code:
+            state = f"성공: 최신 인증번호를 읽었습니다. (끝 두 자리 {code[-2:]})"
+        else:
+            state = f"창은 찾았지만 인증번호를 못 찾았습니다. (화면 요소 {len(nodes)}개)"
+            if nodes and not saved:
+                save_diagnosis(nodes, cfg)
+                saved = True
+        if (state, code) != (shown, last):
+            shown, last = state, code
+            print(f"[{time.strftime('%H:%M:%S')}] {state}", flush=True)
+        time.sleep(1)
+
+
+def run(cfg, phone):
+    u, notes = phone.u, Notifications(cfg)
+    notes.start()
+    # 시작할 때 이미 와 있던 번호는 옛날 번호로 기억한다
+    phone.open_behind()
+    old = {}
+    while True:
+        nodes = phone.read()
+        found = candidates(nodes, cfg) if nodes else []
+        old.update(dict(found))
+        if not phone.settling():
+            break
+        time.sleep(0.5)
+    tracker, status = Tracker(old), None
+    phone.restore_minimized()
+
+    def report(nodes, found):
+        nonlocal status
+        if nodes is None:
+            new = "'휴대폰과 연결' 창이 없습니다. 앱을 열어 주세요. (최소화는 괜찮습니다)"
+        elif found:
+            new = f"화면에서 읽은 {cfg['sender']} 번호: " + ", ".join(f"****{c[-2:]}" for c, _ in found)
+        else:
+            new = f"화면에서 {cfg['sender']} 문자를 못 찾았습니다. (요소 {len(nodes)}개, diagnosis.txt 저장)"
+            save_diagnosis(nodes, cfg)
+        if new != status:
+            status = new
+            print(f"[{time.strftime('%H:%M:%S')}] {new}", flush=True)
+
+    report(nodes, found)
+    print("실행 중입니다. 이 창을 켜 두세요. (F8: 최신 번호 입력, Ctrl+C: 종료)", flush=True)
+    u.GetAsyncKeyState(VK_F8)
+    shown, session, watch_until, next_read = None, None, 0, 0
+    while True:
+        time.sleep(0.05)
+        title = front_title(u)
+        ok, now = allowed(title, cfg["watch_titles"]), time.monotonic()
+        if ok and title != session:  # 인증 창이 새로 앞에 왔을 때 감시 시작
+            watch_until, next_read = now + WATCH, 0
+            if allowed(title, cfg["input_titles"]):
+                print("인증번호 입력 화면을 확인했습니다. 문자를 기다립니다.", flush=True)
+        if ok or now >= watch_until:
+            session = title if ok else None
+        manual = ok and bool(u.GetAsyncKeyState(VK_F8) & 0x8001)
+        if manual:
+            watch_until = max(watch_until, now + 10)
+        alerts = []
+        while not notes.found.empty():
+            alerts.append((notes.found.get(), True))
+        if not manual and not alerts and now < next_read:
+            continue
+        if now < watch_until:
+            phone.open_behind()
+        elif phone.opened:
+            phone.restore_minimized()
+        if manual:  # 방금 펼쳤다면 화면이 최신이 될 때까지 기다린다
+            while phone.settling():
+                time.sleep(0.1)
+        nodes = phone.read()
+        next_read = time.monotonic() + 1
+        found = candidates(nodes, cfg) if nodes else []
+        if now < watch_until and not phone.settling():
+            report(nodes, found)
+        pending = tracker.update(alerts + found, time.monotonic(), phone.settling())
+        code = (pending or tracker.newest or (found[0][0] if found else None)) if manual else pending
+        title = front_title(u)  # 입력 직전에 창을 확인
+        if code and allowed(title, cfg["input_titles"]):
+            type_code(u, code)
+            tracker.pending, shown, watch_until, session = None, None, 0, title
+            phone.restore_minimized()
+            print("인증번호를 입력했습니다.", flush=True)
+        elif code and title != shown:
+            shown = title
+            print(f"새 번호 도착. 지금 창은 입력 대상이 아닙니다: '{title}'", flush=True)
+        elif manual:
+            print("화면에서 인증번호를 찾지 못했습니다.", flush=True)
+        while manual and u.GetAsyncKeyState(VK_F8) & 0x8001:  # 손을 뗄 때까지 대기
+            time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    if sys.platform != "win32":
+        sys.exit("Windows에서 실행해 주세요.")
+    config = json.loads((HERE / "config.json").read_text(encoding="utf-8-sig"))
+    window = PhoneWindow(load_user32(), config["app_titles"])
+    try:
+        (test if "--test" in sys.argv else run)(config, window)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        window.restore_minimized()

@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "onekit PASS 문자 인증 도우미",
+  "version": "1.1",
+  "description": "PASS 문자 인증 화면의 반복 입력을 대신합니다. 보안문자는 직접 입력합니다.",
+  "permissions": [
+    "storage"
+  ],
+  "action": {
+    "default_title": "내 정보 설정",
+    "default_popup": "options.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://nice.checkplus.co.kr/cert/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://kumoh.ac.kr/*",
+        "https://*.kumoh.ac.kr/*"
+      ],
+      "js": [
+        "onekit.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

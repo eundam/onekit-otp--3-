@@ -1,0 +1,10 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>내 정보 설정</title>
+<style>body{font:14px sans-serif;width:260px;padding:12px}label{display:block;margin:8px 0}input,select{width:100%;box-sizing:border-box;padding:6px}button{width:100%;padding:8px}</style>
+<p>이 브라우저에만 저장됩니다.</p>
+<label>통신사 <select id="carrier"><option>SKT 알뜰폰</option><option>SKT</option><option>KT</option><option>KT 알뜰폰</option><option>LG U+</option><option>LG U+ 알뜰폰</option></select></label>
+<label>이름 <input id="name" autocomplete="off"></label>
+<label>생년월일 6자리 <input id="birth" maxlength="6" inputmode="numeric" autocomplete="off"></label>
+<label>주민번호 뒷자리 첫 숫자만 <input id="gender" maxlength="1" inputmode="numeric" autocomplete="off"></label>
+<label>휴대폰 번호 (숫자만) <input id="phone" maxlength="11" inputmode="numeric" autocomplete="off"></label>
+<button id="save">저장</button><p id="msg" role="status"></p>
+<script src="options.js"></script></html>
