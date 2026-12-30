@@ -29,6 +29,7 @@ CLOCK = re.compile(r"(오전|오후|AM|PM)?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?", re.
 AUTO_AGE = 180  # 새 번호가 나타난 뒤 자동 입력을 시도하는 시간(초)
 WATCH = 600     # 인증 창이 앞에 온 뒤 최소화된 앱을 펼쳐 두고 확인하는 시간(초)
 LOAD = 8        # 앱을 새로 켰을 때 메시지 목록이 뜨기를 기다리는 시간(초)
+GUARD = 3       # 앱을 켠 직후 창이 다시 펼쳐지지 않게 지켜보는 시간(초)
 SETTLE = 4      # 앱을 펼친 직후 화면이 최신으로 바뀌기를 기다리는 시간(초)
 VK_F8 = 0x77
 HOST = "com.onekit.otp"  # 확장 프로그램이 이 프로그램을 부르는 이름
@@ -190,7 +191,7 @@ def load_user32():
     u.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
     u.GetAsyncKeyState.restype = C.c_short
     u.FindWindowW.argtypes, u.FindWindowW.restype = [W.LPCWSTR, W.LPCWSTR], W.HWND
-    u.IsIconic.argtypes = [W.HWND]
+    u.IsIconic.argtypes = u.IsWindowVisible.argtypes = [W.HWND]
     u.ShowWindow.argtypes = [W.HWND, C.c_int]
     u.SetForegroundWindow.argtypes = [W.HWND]
     u.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
@@ -218,11 +219,18 @@ def type_code(u, code):
         time.sleep(0.04)
 
 
+def focus(u, hwnd):
+    """쓰던 창으로 돌아간다. 움직임이 0인 마우스 입력을 먼저 보내야 Windows가 거부하지 않는다."""
+    u.SendInput(1, (INPUT * 1)(), C.sizeof(INPUT))
+    u.SetForegroundWindow(hwnd)
+
+
 class PhoneWindow:
     """'휴대폰과 연결' 창. 최소화돼 있으면 필요할 때만 다른 창 뒤에 펼친다."""
 
     def __init__(self, u, titles):
         self.u, self.titles, self.opened, self.settle_until = u, titles, None, 0
+        self.loaded_at = 0
 
     def find(self):
         for cls in ("ApplicationFrameWindow", None):
@@ -233,20 +241,28 @@ class PhoneWindow:
         return None
 
     def launch(self):
-        """앱이 꺼져 있으면 켜고, 화면이 준비될 때까지 기다린 뒤 최소화한다."""
+        """앱이 꺼져 있으면 켜고, 창이 나타나는 즉시 최소화한다."""
         if self.find():
             return
-        print("'휴대폰과 연결'을 여는 중입니다.", flush=True)
-        subprocess.Popen(["explorer.exe", r"shell:AppsFolder\Microsoft.YourPhone_8wekyb3d8bbwe!App"])
-        until = time.monotonic() + 30
+        print("'휴대폰과 연결'을 최소화된 상태로 여는 중입니다.", flush=True)
+        front = self.u.GetForegroundWindow()
+        self.start_app()
+        until, shown = time.monotonic() + 30, False
         while time.monotonic() < until:
-            time.sleep(0.5)
             hwnd = self.find()
-            if hwnd:
-                time.sleep(LOAD)
-                self.u.ShowWindow(hwnd, 6)
-                time.sleep(0.5)
-                return
+            if hwnd and self.u.IsWindowVisible(hwnd):
+                if not shown:  # 앱이 켜지면서 창을 다시 펼칠 수 있어 잠시 더 지켜본다
+                    shown, now = True, time.monotonic()
+                    until, self.loaded_at = now + GUARD, now + LOAD
+                if not self.u.IsIconic(hwnd):
+                    # 앞에 나온 창이면 쓰던 창으로 돌아가고(6), 아니면 활성 창을 건드리지 않는다(7)
+                    self.u.ShowWindow(hwnd, 6 if self.u.GetForegroundWindow() == hwnd else 7)
+                elif front and front != hwnd and self.u.GetForegroundWindow() == hwnd:
+                    focus(self.u, front)  # 최소화된 채 키보드 입력만 잡고 있는 경우
+            time.sleep(0.01)
+
+    def start_app(self):
+        subprocess.Popen(["explorer.exe", r"shell:AppsFolder\Microsoft.YourPhone_8wekyb3d8bbwe!App"])
 
     def open_behind(self):
         hwnd = self.find()
@@ -256,8 +272,9 @@ class PhoneWindow:
         self.u.ShowWindow(hwnd, 4)  # 활성화하지 않고 펼치기
         self.u.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0013)  # 맨 뒤로, 크기·위치 유지
         if front and self.u.GetForegroundWindow() != front:
-            self.u.SetForegroundWindow(front)
-        self.opened, self.settle_until = hwnd, time.monotonic() + SETTLE
+            focus(self.u, front)
+        # 방금 켠 앱이면 메시지 목록을 다 불러올 때까지 기다린다
+        self.opened, self.settle_until = hwnd, max(time.monotonic() + SETTLE, self.loaded_at)
 
     def minimize(self):
         """누가 펼쳤든 창을 최소화한다. 프로그램을 시작할 때 한 번 쓴다."""
