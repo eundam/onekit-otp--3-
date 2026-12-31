@@ -1,3 +1,6 @@
 __pycache__/
 # autostart-on.bat이 PC마다 새로 만드는 파일
 native_host.json
+# 아이폰 단축어의 비밀 키와 주소
+shortcut.json
+shortcut.log

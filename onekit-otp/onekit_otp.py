@@ -17,6 +17,8 @@ from collections import namedtuple
 from ctypes import wintypes as W
 from pathlib import Path
 
+from shortcut import open_receiver
+
 if sys.platform == "win32":
     import winreg
 
@@ -31,6 +33,7 @@ WATCH = 600     # 인증 창이 앞에 온 뒤 최소화된 앱을 펼쳐 두고
 LOAD = 8        # 앱을 새로 켰을 때 메시지 목록이 뜨기를 기다리는 시간(초)
 GUARD = 3       # 앱을 켠 직후 창이 다시 펼쳐지지 않게 지켜보는 시간(초)
 SETTLE = 4      # 앱을 펼친 직후 화면이 최신으로 바뀌기를 기다리는 시간(초)
+SHORTCUT_WAIT = 20  # 아이폰 단축어를 이만큼 기다려도 번호가 안 오면 '휴대폰과 연결'로 읽는다(초)
 VK_F8 = 0x77
 HOST = "com.onekit.otp"  # 확장 프로그램이 이 프로그램을 부르는 이름
 EXTENSION_ID = "kbooikbeelgjfmmfgofaepajijlipbgj"  # extension/manifest.json의 key로 정해지는 값
@@ -445,16 +448,23 @@ def run(cfg, phone, once=False, login=None, new_login=False):
         return
     if not login or not 0 <= time.time() - login <= WATCH:
         login = time.time()
-    phone.launch()
+    receiver = open_receiver()  # 아이폰 단축어를 설정했을 때만 있다
+    phone_on = not receiver     # '휴대폰과 연결'에서 읽는 중인지
+    if phone_on:
+        phone.launch()
     u, notes, tracker, status = phone.u, Notifications(cfg), Tracker(), None
     signal.received()  # 켜지기 전에 남은 신호는 버린다
     notes.start()
 
     def begin():
         """로그인 전에 이미 와 있던 번호를 읽어 옛날 번호로 기억한다."""
-        phone.open_behind()
-        old = set()
-        while True:
+        old, nodes, found = set(), None, []
+        if receiver:
+            old.update(receiver.drain())
+            receiver.keep_open(WATCH)
+        else:
+            phone.open_behind()
+        while not receiver:
             nodes = phone.read()
             # 로그인과 같은 분에 온 번호는 앞뒤를 알 수 없으므로 옛날 번호로 본다
             found = candidates(nodes, cfg, fresh_limit(login) - 1) if nodes else []
@@ -483,10 +493,14 @@ def run(cfg, phone, once=False, login=None, new_login=False):
             status = new
             print(f"[{time.strftime('%H:%M:%S')}] {new}", flush=True)
 
-    report(nodes, found)
+    if phone_on:
+        report(nodes, found)
+    else:
+        print("아이폰 단축어가 보내는 번호를 기다립니다.", flush=True)
     print("실행 중입니다. 이 창을 켜 두세요. (F8: 최신 번호 입력, Ctrl+C: 종료)", flush=True)
     u.GetAsyncKeyState(VK_F8)
     shown, session, watch_until, next_read = None, None, 0, 0
+    waiting = None  # 단축어 번호를 기다리기 시작한 시각
     last_used = time.monotonic()
     while True:
         time.sleep(0.05)
@@ -495,15 +509,19 @@ def run(cfg, phone, once=False, login=None, new_login=False):
             login, last_used = time.time(), time.monotonic()
             begin()
             shown, session, watch_until, next_read = None, None, 0, 0
+            waiting, phone_on = None, not receiver
         title = front_title(u)
         ok, now = allowed(title, cfg["watch_titles"]), time.monotonic()
         if ok:
             last_used = now
+            if receiver:
+                receiver.keep_open(WATCH)
         elif once and now - last_used > WATCH:
             return
         if ok and title != session:  # 인증 창이 새로 앞에 왔을 때 감시 시작
             watch_until, next_read = now + WATCH, 0
             if allowed(title, cfg["input_titles"]):
+                waiting = waiting or now
                 print("인증번호 입력 화면을 확인했습니다. 문자를 기다립니다.", flush=True)
         if ok or now >= watch_until:
             session = title if ok else None
@@ -513,26 +531,33 @@ def run(cfg, phone, once=False, login=None, new_login=False):
         alerts = []
         while not notes.found.empty():
             alerts.append((notes.found.get(), True))
+        if receiver:
+            alerts += [(code, True) for code in receiver.drain()]
         if not manual and not alerts and now < next_read:
             continue
-        if now < watch_until:
+        late = waiting and now < watch_until and now - waiting > SHORTCUT_WAIT
+        if not phone_on and not alerts and (late or manual and not tracker.newest):
+            print("단축어로 온 번호가 없어 '휴대폰과 연결'에서 읽습니다.", flush=True)
+            phone.launch()
+            phone_on = True
+        if phone_on and now < watch_until:
             phone.open_behind()
         elif phone.opened:
             phone.restore_minimized()
         if manual:  # 방금 펼쳤다면 화면이 최신이 될 때까지 기다린다
             while phone.settling():
                 time.sleep(0.1)
-        nodes = phone.read()
+        nodes = phone.read() if phone_on else None
         next_read = time.monotonic() + 1
         found = candidates(nodes, cfg, fresh_limit(login)) if nodes else []
-        if now < watch_until and not phone.settling():
+        if phone_on and now < watch_until and not phone.settling():
             report(nodes, found)
         pending = tracker.update(alerts + found, time.monotonic())
         code = (pending or tracker.newest or (found[0][0] if found else None)) if manual else pending
         title = front_title(u)  # 입력 직전에 창을 확인
         if code and allowed(title, cfg["input_titles"]):
             type_code(u, code)
-            tracker.pending, shown, watch_until, session = None, None, 0, title
+            tracker.pending, shown, watch_until, session, waiting = None, None, 0, title, None
             phone.restore_minimized()
             print("인증번호를 입력했습니다.", flush=True)
         elif code and title != shown:

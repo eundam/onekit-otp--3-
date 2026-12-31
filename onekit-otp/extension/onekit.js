@@ -9,6 +9,7 @@ addEventListener("click", (e) => {
   let el = e.target;
   for (let i = 0; el && i < 6; i++, el = el.parentElement) {
     if ((el.innerText || el.value || "").replace(/\s+/g, "") === "본인명의휴대전화") {
+      chrome.storage.local.set({ passClick: Date.now() });  // PASS 창이 버튼 없이 바로 시작하게 한다
       chrome.runtime.sendMessage({ type: "start-otp", login: true }).catch(() => {});  // 실패하면 PASS 인증번호 화면에서 다시 시도한다
       return;
     }
